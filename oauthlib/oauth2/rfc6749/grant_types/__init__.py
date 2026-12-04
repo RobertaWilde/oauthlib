@@ -2,6 +2,10 @@
 oauthlib.oauth2.rfc6749.grant_types
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 """
+from ..authorization_code_store import (
+    AuthorizationCodeRecord, AuthorizationCodeState, AuthorizationCodeStore,
+    InMemoryAuthorizationCodeStore,
+)
 from .authorization_code import AuthorizationCodeGrant
 from .client_credentials import ClientCredentialsGrant
 from .implicit import ImplicitGrant

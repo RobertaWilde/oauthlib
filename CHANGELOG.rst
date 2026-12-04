@@ -4,6 +4,16 @@ Changelog
 Unreleased:
 ------------------
 OAuth2.0 Provider:
+* Authorization codes now use a three-state ``pending``/``consumed``/``revoked``
+  lifecycle advanced with atomic compare-and-swap transitions. A concurrent
+  redemption of the same code can no longer issue two tokens. Failed token
+  issuance compensates a claimed code back to ``pending``, while expired or
+  revoked codes are rejected. The default
+  :class:`~oauthlib.oauth2.InMemoryAuthorizationCodeStore` covers a single
+  process; deployments with shared storage should provide an implementation
+  backed by a conditional database update. Existing
+  ``validate_code``/``invalidate_authorization_code`` validators remain
+  compatible.
 * **Breaking**: #988: PKCE parameters are now validated against RFC 7636
   syntax. ``code_verifier`` must be 43-128 unreserved ASCII characters
   (``[A-Za-z0-9-._~]``) at the token endpoint (rejected with ``invalid_grant``)

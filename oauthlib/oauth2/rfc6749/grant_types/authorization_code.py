@@ -8,13 +8,42 @@ import hmac
 import json
 import logging
 import re
+import threading
+import time
+import weakref
 
 from oauthlib import common
 
 from .. import errors
+from ..authorization_code_store import (
+    CONSUMED, PENDING, REVOKED, AuthorizationCodeState,
+    AuthorizationCodeStore, InMemoryAuthorizationCodeStore,
+)
 from .base import GrantTypeBase, revalidate_response_mode
 
 log = logging.getLogger(__name__)
+
+# A validator commonly backs several grant instances (notably the OpenID
+# Connect dispatcher has separate OAuth2/OIDC/hybrid grant objects).  Share
+# the default in-memory store between them so a code issued by one instance
+# is visible to the instance that redeems it.  Validators are weak keys so
+# the store does not keep them alive.
+_default_stores = weakref.WeakKeyDictionary()
+_default_stores_lock = threading.Lock()
+
+
+def _default_store_for(validator):
+    try:
+        with _default_stores_lock:
+            store = _default_stores.get(validator)
+            if store is None:
+                store = InMemoryAuthorizationCodeStore()
+                _default_stores[validator] = store
+            return store
+    except TypeError:
+        # Validator objects without weak-reference support still work, but
+        # cannot share a store across grant instances.
+        return InMemoryAuthorizationCodeStore()
 
 # RFC 7636 Section 4.1: code_verifier = 43*128unreserved
 # unreserved = ALPHA / DIGIT / "-" / "." / "_" / "~"
@@ -176,6 +205,14 @@ class AuthorizationCodeGrant(GrantTypeBase):
     Exchange (PKCE, pronounced "pixy") is implemented in the current oauthlib
     implementation.
 
+    Codes issued by this grant are tracked in a three-state
+    ``pending``/``consumed``/``revoked`` lifecycle. Redemption atomically
+    compares and swaps the code from ``pending`` to ``consumed`` before a
+    token is created, so concurrent requests cannot both succeed. If token
+    issuance fails before the token is persisted, the code is compensated
+    back to ``pending``. The default store is in-memory; pass
+    ``authorization_code_store`` for a durable, multi-process implementation.
+
     .. _`Authorization Code Grant`: https://tools.ietf.org/html/rfc6749#section-4.1
     .. _`PKCE`: https://tools.ietf.org/html/rfc7636
     """
@@ -190,6 +227,147 @@ class AuthorizationCodeGrant(GrantTypeBase):
         'plain': code_challenge_method_plain,
         'S256': code_challenge_method_s256
     }
+
+    _MISSING = object()
+
+    def __init__(self, request_validator=None, **kwargs):
+        store = kwargs.pop('authorization_code_store', self._MISSING)
+        if store is self._MISSING:
+            store = kwargs.pop('code_store', self._MISSING)
+        super().__init__(request_validator=request_validator, **kwargs)
+
+        if store is self._MISSING:
+            store = self._configured_authorization_code_store()
+        if store is None or store is self._MISSING:
+            store = _default_store_for(self.request_validator)
+        self.authorization_code_store = store
+
+    def _configured_authorization_code_store(self):
+        """Find a store configured on the grant class or validator.
+
+        Only statically configured attributes are considered.  This avoids
+        mistaking attributes dynamically created by mock validators (or other
+        permissive objects) for a configured store.
+        """
+        for namespace in (vars(type(self)), vars(type(self.request_validator))):
+            store = namespace.get('authorization_code_store', self._MISSING)
+            if store is not self._MISSING:
+                return store
+        try:
+            validator_vars = vars(self.request_validator)
+        except TypeError:
+            validator_vars = {}
+        return validator_vars.get('authorization_code_store', self._MISSING)
+
+    def _authorization_code_expires_at(self, grant, request):
+        """Return an absolute expiry timestamp for a newly issued code, if any."""
+        expires_at = grant.get('expires_at')
+        if expires_at is not None:
+            return expires_at
+
+        for attr in ('authorization_code_expires_at', 'code_expires_at'):
+            value = getattr(request, attr, None)
+            if value is not None:
+                return value
+
+        expires_in = grant.get('expires_in')
+        if expires_in is None:
+            expires_in = getattr(self, 'authorization_code_expires_in', None)
+        if expires_in is None:
+            for attr in ('authorization_code_expires_in', 'code_expires_in',
+                         'expires_in'):
+                value = getattr(request, attr, None)
+                if value is not None:
+                    expires_in = value
+                    break
+        if expires_in is None:
+            return None
+        try:
+            now = getattr(self.authorization_code_store, 'now', None)
+            reference_time = now() if callable(now) else time.time()
+            return reference_time + float(expires_in)
+        except (TypeError, ValueError):
+            return None
+
+    def _register_authorization_code(self, grant, request):
+        self.authorization_code_store.register(
+            grant['code'],
+            client_id=request.client_id,
+            expires_at=self._authorization_code_expires_at(grant, request),
+            metadata={'redirect_uri': request.redirect_uri},
+        )
+
+    def _claim_authorization_code(self, request):
+        """Atomically move the code from pending to consumed.
+
+        Raises ``InvalidGrantError`` if another request won the race, or if the
+        code expired or was revoked.  Codes that were never registered with the
+        store fall back to the legacy validate-then-invalidate path, so grant
+        implementations that persist codes elsewhere keep working.  Codes
+        issued through ``create_authorization_response`` are always registered.
+        """
+        claimed = self.authorization_code_store.consume(
+            request.code, create_if_missing=False,
+        )
+        if not claimed and self.authorization_code_store.get(
+                request.code) is None:
+            # Unknown to this store: preserve compatibility with validators
+            # that persist authorization codes outside oauthlib.  A short-lived
+            # in-flight mark still prevents two simultaneous requests from
+            # redeeming the same externally persisted code in this process.
+            acquire_unregistered = getattr(
+                self.authorization_code_store, 'acquire_unregistered', None)
+            if acquire_unregistered is not None:
+                if not acquire_unregistered(request.code):
+                    raise errors.InvalidGrantError(
+                        request=request,
+                        description='Authorization code is already being redeemed.',
+                    )
+                request._oauthlib_authorization_code_unregistered = True
+            return
+        if not claimed:
+            log.debug(
+                'Authorization code %s is not redeemable (already consumed, '
+                'expired, or revoked).', common.log_safe(request.code))
+            raise errors.InvalidGrantError(
+                request=request,
+                description='Authorization code has already been used, expired, or revoked.',
+            )
+
+    def _compensate_authorization_code(self, request):
+        """Return a claimed code to pending after a failed redemption."""
+        if getattr(request, '_oauthlib_authorization_code_unregistered', False):
+            self.authorization_code_store.release_unregistered(request.code)
+            request._oauthlib_authorization_code_unregistered = False
+            return
+        try:
+            released = self.authorization_code_store.release(
+                request.code)
+        except Exception:
+            log.exception(
+                'Failed to compensate authorization code %s after a token '
+                'issuance failure.', common.log_safe(request.code))
+            return
+        if not released:
+            log.warning(
+                'Authorization code %s was not compensated; it is no longer '
+                'in the consumed state.', common.log_safe(request.code))
+
+    def revoke_authorization_code(self, client_id=None, code=None, request=None):
+        """Revoke an authorization code so that it can never be redeemed.
+
+        This accepts either ``(client_id, code)`` or the request-validator
+        style ``(client_id, code, request)``.
+
+        :param client_id: Unicode client identifier.
+        :param code: The authorization code to revoke.
+        :param request: Optional OAuthlib request.
+        :rtype: bool
+        """
+        if code is None:
+            code = client_id
+            client_id = getattr(request, 'client_id', None)
+        return self.authorization_code_store.revoke(code, client_id=client_id)
 
     def create_authorization_code(self, request):
         """
@@ -317,6 +495,7 @@ class AuthorizationCodeGrant(GrantTypeBase):
         log.debug('Saving grant %r for %r.', grant, request)
         self.request_validator.save_authorization_code(
             request.client_id, grant, request)
+        self._register_authorization_code(grant, request)
         return self.prepare_authorization_response(
             request, grant, {}, None, 302)
 
@@ -338,20 +517,37 @@ class AuthorizationCodeGrant(GrantTypeBase):
         headers = self._get_default_headers()
         try:
             self.validate_token_request(request)
+            self._claim_authorization_code(request)
             log.debug('Token request validation ok for %r.', request)
         except errors.OAuth2Error as e:
             log.debug('Client error during validation of %r. %r.', request, e)
             headers.update(e.headers)
             return headers, e.json, e.status_code
 
-        token = token_handler.create_token(request, refresh_token=self.refresh_token)
+        token_committed = False
+        try:
+            token = token_handler.create_token(request, refresh_token=self.refresh_token)
 
-        for modifier in self._token_modifiers:
-            token = modifier(token, token_handler, request)
+            for modifier in self._token_modifiers:
+                token = modifier(token, token_handler, request)
 
-        self.request_validator.save_token(token, request)
-        self.request_validator.invalidate_authorization_code(
-            request.client_id, request.code, request)
+            self.request_validator.save_token(token, request)
+            token_committed = True
+            self.request_validator.invalidate_authorization_code(
+                request.client_id, request.code, request)
+        except BaseException:
+            # If the token was not persisted, return the code to pending so a
+            # transient failure (or a crash caught by the application) can be
+            # retried.  Once save_token completed the redemption is committed;
+            # releasing the code then could mint a second token.
+            if not token_committed:
+                self._compensate_authorization_code(request)
+            raise
+        finally:
+            if getattr(request, '_oauthlib_authorization_code_unregistered', False):
+                self.authorization_code_store.release_unregistered(
+                    request.code, committed=token_committed)
+                request._oauthlib_authorization_code_unregistered = False
         headers.update(self._create_cors_headers(request))
         return headers, json.dumps(token), 200
 

@@ -72,14 +72,26 @@ class Server(
         :param kwargs: Extra parameters to pass to authorization-,
                        token-, resource-, and revocation-endpoint constructors.
         """
-        self.auth_grant = OAuth2AuthorizationCodeGrant(request_validator)
+        self.auth_grant = OAuth2AuthorizationCodeGrant(
+            request_validator,
+            authorization_code_store=kwargs.get(
+                'authorization_code_store', kwargs.get('code_store')),
+        )
         self.implicit_grant = OAuth2ImplicitGrant(request_validator)
         self.password_grant = ResourceOwnerPasswordCredentialsGrant(request_validator)
         self.credentials_grant = ClientCredentialsGrant(request_validator)
         self.refresh_grant = RefreshTokenGrant(request_validator)
-        self.openid_connect_auth = AuthorizationCodeGrant(request_validator)
+        self.openid_connect_auth = AuthorizationCodeGrant(
+            request_validator,
+            authorization_code_store=kwargs.get(
+                'authorization_code_store', kwargs.get('code_store')),
+        )
         self.openid_connect_implicit = ImplicitGrant(request_validator)
-        self.openid_connect_hybrid = HybridGrant(request_validator)
+        self.openid_connect_hybrid = HybridGrant(
+            request_validator,
+            authorization_code_store=kwargs.get(
+                'authorization_code_store', kwargs.get('code_store')),
+        )
         self.device_code_grant = DeviceCodeGrant(request_validator, **kwargs)
 
         self.bearer = BearerToken(

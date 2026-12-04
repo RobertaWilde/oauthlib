@@ -52,7 +52,11 @@ class Server(
         :param kwargs: Extra parameters to pass to authorization-,
                        token-, resource-, and revocation-endpoint constructors.
         """
-        self.auth_grant = AuthorizationCodeGrant(request_validator)
+        self.auth_grant = AuthorizationCodeGrant(
+            request_validator,
+            authorization_code_store=kwargs.get(
+                'authorization_code_store', kwargs.get('code_store')),
+        )
         self.implicit_grant = ImplicitGrant(request_validator)
         self.password_grant = ResourceOwnerPasswordCredentialsGrant(request_validator)
         self.credentials_grant = ClientCredentialsGrant(request_validator)
@@ -119,7 +123,11 @@ class WebApplicationServer(
         :param kwargs: Extra parameters to pass to authorization-,
                        token-, resource-, and revocation-endpoint constructors.
         """
-        self.auth_grant = AuthorizationCodeGrant(request_validator)
+        self.auth_grant = AuthorizationCodeGrant(
+            request_validator,
+            authorization_code_store=kwargs.get(
+                'authorization_code_store', kwargs.get('code_store')),
+        )
         self.refresh_grant = RefreshTokenGrant(request_validator)
         self.bearer = BearerToken(
             request_validator, token_generator, token_expires_in, refresh_token_generator
